@@ -16,7 +16,6 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
-import kotlin.math.abs
 
 class ArcheryAccessibilityService : AccessibilityService() {
 
@@ -29,26 +28,46 @@ class ArcheryAccessibilityService : AccessibilityService() {
     private lateinit var infoPill: TextView
     private lateinit var pillParams: WindowManager.LayoutParams
 
-    private lateinit var aimView: AimRingView
+    private lateinit var aimView: GuideTargetView
     private lateinit var aimParams: WindowManager.LayoutParams
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastPillText = ""
-    private var lastAimX = -1
-    private var lastAimY = -1
+    private var lastAimX = Int.MIN_VALUE
+    private var lastAimY = Int.MIN_VALUE
+    private var lastDiameter = -1
 
-    private class AimRingView(context: Context) : View(context) {
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#442563EB")
+    /**
+     * Guide Target drawn to match the exact outer size & concentric rings of the Real Target.
+     * Aim at the middle dot/crosshair of this Guide Target to hit the Real Target dead-center.
+     */
+    private class GuideTargetView(context: Context) : View(context) {
+        private val outerFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#262563EB")
             style = Paint.Style.FILL
         }
-        private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        private val outerRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#CC38BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = 4.5f
+        }
+        private val midRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#8838BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = 3f
+        }
+        private val innerBullRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#EE38BDF8")
+            style = Paint.Style.STROKE
+            strokeWidth = 3.5f
+        }
+        private val centerCross = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#38BDF8")
             style = Paint.Style.STROKE
-            strokeWidth = 6f
+            strokeWidth = 3f
         }
-        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#38BDF8")
+        private val centerDot = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
             style = Paint.Style.FILL
         }
 
@@ -56,10 +75,20 @@ class ArcheryAccessibilityService : AccessibilityService() {
             super.onDraw(canvas)
             val cx = width / 2f
             val cy = height / 2f
-            val r = (minOf(width, height) / 2f) - 5f
-            canvas.drawCircle(cx, cy, r, fillPaint)
-            canvas.drawCircle(cx, cy, r, ringPaint)
-            canvas.drawCircle(cx, cy, 7f, dotPaint)
+            val rOuter = (minOf(width, height) / 2f) - 4f
+            if (rOuter <= 4f) return
+
+            // Exact replica rings of the real archery target
+            canvas.drawCircle(cx, cy, rOuter, outerFill)
+            canvas.drawCircle(cx, cy, rOuter, outerRing)
+            canvas.drawCircle(cx, cy, rOuter * 0.62f, midRing)
+            canvas.drawCircle(cx, cy, rOuter * 0.25f, innerBullRing)
+
+            // Crisp middle crosshair + center dot for exact alignment
+            val crossLen = (rOuter * 0.16f).coerceIn(8f, 18f)
+            canvas.drawLine(cx - crossLen, cy, cx + crossLen, cy, centerCross)
+            canvas.drawLine(cx, cy - crossLen, cx, cy + crossLen, centerCross)
+            canvas.drawCircle(cx, cy, 4.5f, centerDot)
         }
     }
 
@@ -87,7 +116,7 @@ class ArcheryAccessibilityService : AccessibilityService() {
         }
 
         infoPill = TextView(this).apply {
-            text = "⠿ ARCHERY AIM: READY"
+            text = "⠿ 60FPS GUIDE: READY"
             setTextColor(Color.WHITE)
             textSize = 13.5f
             typeface = Typeface.DEFAULT_BOLD
@@ -123,11 +152,11 @@ class ArcheryAccessibilityService : AccessibilityService() {
         }
         windowManager.addView(infoPill, pillParams)
 
-        val ringSize = 84
-        aimView = AimRingView(this).apply { visibility = View.GONE }
+        val defaultSize = 150
+        aimView = GuideTargetView(this).apply { visibility = View.GONE }
         aimParams = WindowManager.LayoutParams(
-            ringSize,
-            ringSize,
+            defaultSize,
+            defaultSize,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
@@ -142,8 +171,14 @@ class ArcheryAccessibilityService : AccessibilityService() {
         windowManager.addView(aimView, aimParams)
     }
 
-    fun updateAimTarget(status: String, centerX: Float, centerY: Float) {
-        val half = aimParams.width / 2
+    fun updateAimTarget(
+        status: String,
+        centerX: Float,
+        centerY: Float,
+        guideOuterRadiusPx: Float
+    ) {
+        val diameter = (guideOuterRadiusPx * 2f).toInt().coerceIn(76, 360)
+        val half = diameter / 2
         val nx = (centerX - half).toInt()
         val ny = (centerY - half).toInt()
 
@@ -154,20 +189,27 @@ class ArcheryAccessibilityService : AccessibilityService() {
             }
             if (::aimView.isInitialized) {
                 val wasHidden = aimView.visibility != View.VISIBLE
-                if (wasHidden || abs(nx - lastAimX) > 2 || abs(ny - lastAimY) > 2) {
+                if (wasHidden || nx != lastAimX || ny != lastAimY || diameter != lastDiameter) {
                     lastAimX = nx
                     lastAimY = ny
+                    lastDiameter = diameter
+
+                    aimParams.width = diameter
+                    aimParams.height = diameter
                     aimParams.x = nx
                     aimParams.y = ny
                     aimView.visibility = View.VISIBLE
-                    try { windowManager.updateViewLayout(aimView, aimParams) } catch (_: Exception) {}
+                    try {
+                        windowManager.updateViewLayout(aimView, aimParams)
+                        aimView.invalidate()
+                    } catch (_: Exception) {}
                 }
             }
         }
     }
 
     fun hideAimTarget() {
-        val idle = "⠿ ARCHERY AIM: SCAN..."
+        val idle = "⠿ 60FPS GUIDE: SCAN..."
         mainHandler.post {
             if (::infoPill.isInitialized && lastPillText != idle) {
                 lastPillText = idle
@@ -175,8 +217,8 @@ class ArcheryAccessibilityService : AccessibilityService() {
             }
             if (::aimView.isInitialized && aimView.visibility != View.GONE) {
                 aimView.visibility = View.GONE
-                lastAimX = -1
-                lastAimY = -1
+                lastAimX = Int.MIN_VALUE
+                lastAimY = Int.MIN_VALUE
             }
         }
     }
